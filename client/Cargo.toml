@@ -1,0 +1,15 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.52.3", features = ["full"] }
+web-transport = "0.10.6"
+web-transport-quinn = "0.11.9"
+quinn = "0.11.11"
+rustls = { version = "0.23.41", features = ["ring"] }
+url = "2.5.8"
+anyhow = "1.0.95"
+bytes = "1.10.0"
+futures = "0.3.31"

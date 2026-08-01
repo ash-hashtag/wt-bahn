@@ -1,113 +1,12 @@
 use anyhow::{Context, Result};
-use rustls::client::danger::{ServerCertVerifier, ServerCertVerified};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{Error, SignatureScheme};
-use std::net::{SocketAddr, ToSocketAddrs};
+use bytes::Bytes;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use web_transport_quinn::ServerBuilder;
-
-// Custom TLS verifier to skip certificate checks for local development/testing
-#[derive(Debug)]
-struct NoCertificateVerification;
-
-impl ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PKCS1_SHA256,
-        ]
-    }
-}
-
-// Helper to construct Quinn client config
-fn get_client_config() -> quinn::ClientConfig {
-    let mut tls_config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-        .with_no_client_auth();
-    tls_config.alpn_protocols = vec![web_transport_quinn::ALPN.as_bytes().to_vec()];
-    let quinn_tls_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
-    quinn::ClientConfig::new(Arc::new(quinn_tls_config))
-}
-
-// Connect helper
-async fn connect_to(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<web_transport::Session> {
-    let host = url.host_str().context("URL lacks host")?;
-    let port = url.port().unwrap_or(4433);
-    let server_addr = format!("{}:{}", host, port)
-        .to_socket_addrs()?
-        .next()
-        .context("No address resolved")?;
-    let conn = endpoint.connect(server_addr, host)?.await?;
-    let quinn_session = web_transport_quinn::Session::connect(conn, url.clone()).await?;
-    Ok(web_transport::Session::from(quinn_session))
-}
-
-// Write helper
-async fn write_all(send: &mut web_transport::SendStream, mut data: &[u8]) -> Result<()> {
-    while !data.is_empty() {
-        let n = send.write(data).await.context("Failed to write to stream")?;
-        if n == 0 {
-            anyhow::bail!("Stream closed prematurely");
-        }
-        data = &data[n..];
-    }
-    Ok(())
-}
-
-// Read line helper for chat
-async fn read_line(recv: &mut web_transport::RecvStream) -> Result<String> {
-    let mut buf = Vec::new();
-    loop {
-        match recv.read(1).await? {
-            Some(bytes) => {
-                buf.extend_from_slice(&bytes);
-                if buf.ends_with(b"\n") {
-                    break;
-                }
-            }
-            None => anyhow::bail!("Stream EOF while reading line"),
-        }
-    }
-    Ok(String::from_utf8_lossy(&buf).to_string())
-}
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
+    rustls::crypto::ring::default_provider().install_default().ok();
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
@@ -122,7 +21,9 @@ async fn main() -> Result<()> {
                 print_usage();
                 std::process::exit(1);
             }
-            run_client_testsuite(&args[2]).await?;
+            let target_url = &args[2];
+            let cert_hash = args.get(3).cloned();
+            run_client_testsuite(target_url, cert_hash).await?;
         }
         "server" => {
             let mut addr_str = "127.0.0.1:5008";
@@ -142,102 +43,93 @@ async fn main() -> Result<()> {
 
 fn print_usage() {
     println!("Usage:");
-    println!("  cargo run -p testsuite -- client <target_server_url> (e.g., https://127.0.0.1:5007)");
-    println!("  cargo run -p testsuite -- server [--addr <address>]   (default port: 5008)");
+    println!("  cargo run -p testsuite -- client <target_server_url> [cert_hash_hex]");
+    println!("  cargo run -p testsuite -- server [--addr <address>]   (default: 127.0.0.1:5008)");
 }
 
 // ============================================================================
-// CLIENT MODE: TESTING AN EXTERNAL SERVER
+// CLIENT MODE: TEST AN EXTERNAL SERVER
 // ============================================================================
-async fn run_client_testsuite(target_url_str: &str) -> Result<()> {
-    let target_url = url::Url::parse(target_url_str).context("Invalid target URL")?;
+async fn run_client_testsuite(target_url_str: &str, cert_hash: Option<String>) -> Result<()> {
+    let base_url = url::Url::parse(target_url_str).context("Invalid target URL")?;
     println!("============================================================");
     println!("          WT-BAHN CLIENT TEST SUITE");
     println!("  Testing target: {}", target_url_str);
     println!("============================================================");
 
-    let client_config = get_client_config();
-    let mut endpoint = quinn::Endpoint::client("[::]:0".parse().unwrap())?;
-    endpoint.set_default_client_config(client_config);
+    let mut allowed_hashes = Vec::new();
+    if let Some(hash) = cert_hash {
+        let clean: String = hash.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if let Ok(bytes) = parse_hex_hash(&clean) {
+            allowed_hashes.push(bytes);
+        }
+    }
+    let bypass_cert = allowed_hashes.is_empty();
 
+    let client = Arc::new(client::WebTransportClient::new(bypass_cert, allowed_hashes)?);
     let mut results = Vec::new();
 
-    // Case 1: Rejection of invalid path
+    // 1. Rejection of invalid path
     print!("Case 1: Rejection of invalid path ... ");
-    match test_invalid_path(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Rejection of invalid path", true, "Rejected invalid path with 404".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Rejection of invalid path", false, format!("{:?}", e)));
-        }
+    match test_invalid_path(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Rejection of invalid path", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Rejection of invalid path", false, format!("{:?}", e))); }
     }
 
-    // Case 2: Echo stream write and clean close (FIN)
-    print!("Case 2: Stream echo and clean close (FIN) ... ");
-    match test_echo_stream_fin(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Stream echo and clean close (FIN)", true, "Successfully echoed and closed".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Stream echo and clean close (FIN)", false, format!("{:?}", e)));
-        }
+    // 2. Connection and clean close
+    print!("Case 2: Connection and clean close ... ");
+    match test_connection_close(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Connection and clean close", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Connection and clean close", false, format!("{:?}", e))); }
     }
 
-    // Case 3: Stream write and reset (RESET_STREAM)
-    print!("Case 3: Stream write and reset (RESET_STREAM) ... ");
-    match test_echo_stream_reset(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Stream write and reset (RESET_STREAM)", true, "Handled stream reset cleanly".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Stream write and reset (RESET_STREAM)", false, format!("{:?}", e)));
-        }
+    // 3. Bidirectional stream echo & clean close (FIN)
+    print!("Case 3: Bidirectional stream echo & FIN ... ");
+    match test_stream_echo(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Bidirectional stream echo & FIN", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Bidirectional stream echo & FIN", false, format!("{:?}", e))); }
     }
 
-    // Case 4: Empty stream immediate close (FIN)
-    print!("Case 4: Empty stream immediate close (FIN) ... ");
-    match test_empty_stream_fin(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Empty stream immediate close (FIN)", true, "Closed empty stream cleanly".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Empty stream immediate close (FIN)", false, format!("{:?}", e)));
-        }
+    // 4. Stream write and reset (RESET_STREAM)
+    print!("Case 4: Stream write and reset (RESET_STREAM) ... ");
+    match test_stream_reset(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Stream write and reset (RESET_STREAM)", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Stream write and reset (RESET_STREAM)", false, format!("{:?}", e))); }
     }
 
-    // Case 5: Multi-client chat broadcast & leave notification
-    print!("Case 5: Multi-client chat broadcast & notify ... ");
-    match test_chat_broadcast(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Multi-client chat broadcast & notify", true, "Verified broadcasts and leave events".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Multi-client chat broadcast & notify", false, format!("{:?}", e)));
-        }
+    // 5. Unidirectional stream echo
+    print!("Case 5: Unidirectional stream echo ... ");
+    match test_uni_echo(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Unidirectional stream echo", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Unidirectional stream echo", false, format!("{:?}", e))); }
     }
 
-    // Case 6: Clean session close by client
-    print!("Case 6: Session close (clean exit) ... ");
-    match test_session_close(&endpoint, &target_url).await {
-        Ok(_) => {
-            println!("PASSED");
-            results.push(("Session close (clean exit)", true, "Closed session cleanly".to_string()));
-        }
-        Err(e) => {
-            println!("FAILED");
-            results.push(("Session close (clean exit)", false, format!("{:?}", e)));
-        }
+    // 6. Datagram echo
+    print!("Case 6: Datagram echo ... ");
+    match test_datagram_echo(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Datagram echo", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Datagram echo", false, format!("{:?}", e))); }
+    }
+
+    // 7. Max size datagram (1200 bytes)
+    print!("Case 7: Max size datagram (1200 bytes) ... ");
+    match test_datagram_max_size(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Max size datagram (1200 bytes)", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Max size datagram (1200 bytes)", false, format!("{:?}", e))); }
+    }
+
+    // 8. Abrupt disconnection (drop session)
+    print!("Case 8: Abrupt disconnection ... ");
+    match test_abrupt_close(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Abrupt disconnection", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Abrupt disconnection", false, format!("{:?}", e))); }
+    }
+
+    // 9. Idle timeout (network loss simulation)
+    print!("Case 9: Idle timeout (network loss simulation) ... ");
+    match test_idle_timeout(&client, &base_url).await {
+        Ok(_) => { println!("PASSED"); results.push(("Idle timeout", true, "".to_string())); }
+        Err(e) => { println!("FAILED"); results.push(("Idle timeout", false, format!("{:?}", e))); }
     }
 
     // Print final report
@@ -264,208 +156,293 @@ async fn run_client_testsuite(target_url_str: &str) -> Result<()> {
     Ok(())
 }
 
-async fn test_invalid_path(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut invalid_url = url.clone();
-    invalid_url.set_path("/non-existent-path-for-test-rejection");
-    match connect_to(endpoint, &invalid_url).await {
+async fn test_invalid_path(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/invalid_path_rejection");
+    match client.connect(&url).await {
         Ok(_) => anyhow::bail!("Expected handshake rejection for unknown path, but connection succeeded"),
-        Err(_) => Ok(()), // Handshake rejected as expected
+        Err(_) => Ok(()), // Rejected as expected
     }
 }
 
-async fn test_echo_stream_fin(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut echo_url = url.clone();
-    echo_url.set_path("/echo");
-    let session = connect_to(endpoint, &echo_url).await?;
+async fn test_connection_close(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/connection");
+    let session = client.connect(&url).await?;
+    session.close(200, "clean-close-test");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Ok(())
+}
+
+async fn test_stream_echo(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/stream_echo");
+    let session = client.connect(&url).await?;
     let (mut send, mut recv) = session.open_bi().await?;
 
-    let payload = b"autobahn-test-bi-payload";
-    write_all(&mut send, payload).await?;
+    let payload = b"hello bidirectional stream echo";
+    send.write_all(payload).await?;
     send.finish()?;
 
-    // Read echoed payload
-    let mut received = Vec::new();
+    let mut buf = Vec::new();
     loop {
         match recv.read(4096).await? {
-            Some(bytes) => received.extend_from_slice(&bytes),
-            None => break, // Clean EOF
+            Some(bytes) => buf.extend_from_slice(&bytes),
+            None => break, // FIN received
         }
     }
 
-    if received != payload {
-        anyhow::bail!("Echo payload mismatch! Sent: {:?}, Got: {:?}", payload, received);
+    if buf != payload {
+        anyhow::bail!("Payload mismatch! Sent: {:?}, Got: {:?}", String::from_utf8_lossy(payload), String::from_utf8_lossy(&buf));
     }
     Ok(())
 }
 
-async fn test_echo_stream_reset(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut echo_url = url.clone();
-    echo_url.set_path("/echo");
-    let session = connect_to(endpoint, &echo_url).await?;
+async fn test_stream_reset(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/stream_reset");
+    let session = client.connect(&url).await?;
     let (mut send, mut _recv) = session.open_bi().await?;
 
-    write_all(&mut send, b"partial-data-before-reset").await?;
-    send.reset(101); // Reset immediately
+    send.write(b"partial-data").await?;
+    send.reset(99);
 
-    // Sleep briefly to ensure the reset goes out before session is dropped
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
 }
 
-async fn test_empty_stream_fin(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut echo_url = url.clone();
-    echo_url.set_path("/echo");
-    let session = connect_to(endpoint, &echo_url).await?;
+async fn test_uni_echo(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/uni_echo");
+    let session = client.connect(&url).await?;
+    
+    let mut send = session.open_uni().await?;
+    let payload = b"unidirectional test payload";
+    send.write_all(payload).await?;
+    send.finish()?;
+
+    // Expect the server to open a uni-stream back to us containing the same data
+    let mut recv = session.accept_uni().await?;
+    let mut buf = Vec::new();
+    loop {
+        match recv.read(4096).await? {
+            Some(bytes) => buf.extend_from_slice(&bytes),
+            None => break,
+        }
+    }
+
+    if buf != payload {
+        anyhow::bail!("Uni payload mismatch! Sent: {:?}, Got: {:?}", String::from_utf8_lossy(payload), String::from_utf8_lossy(&buf));
+    }
+    Ok(())
+}
+
+async fn test_datagram_echo(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/datagram_echo");
+    let session = client.connect(&url).await?;
+
+    let payload = Bytes::from_static(b"hello datagram echo");
+    session.send_datagram(payload.clone()).await?;
+
+    let recv = session.recv_datagram().await?;
+    if recv != payload {
+        anyhow::bail!("Datagram mismatch! Sent: {:?}, Got: {:?}", payload, recv);
+    }
+    Ok(())
+}
+
+async fn test_datagram_max_size(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/datagram_max_size");
+    let session = client.connect(&url).await?;
+
+    // 1200 bytes fits in standard QUIC MTU
+    let payload = Bytes::from(vec![0xAA; 1200]);
+    session.send_datagram(payload.clone()).await?;
+
+    let recv = session.recv_datagram().await?;
+    if recv != payload {
+        anyhow::bail!("Max size datagram mismatch!");
+    }
+    Ok(())
+}
+
+async fn test_abrupt_close(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/abrupt_close");
+    let session = client.connect(&url).await?;
+    
     let (mut send, mut _recv) = session.open_bi().await?;
+    send.write(b"data-before-abrupt-drop").await?;
 
-    send.finish()?; // Instantly close send side
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // Abruptly drop the session without calling close()
+    drop(session);
+    
+    tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
 }
 
-async fn test_chat_broadcast(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut chat_url = url.clone();
-    chat_url.set_path("/chat");
+async fn test_idle_timeout(client: &client::WebTransportClient, base_url: &url::Url) -> Result<()> {
+    let mut url = base_url.clone();
+    url.set_path("/case/idle_timeout");
+    let session = client.connect(&url).await?;
 
-    // Client A joins
-    let session_a = connect_to(endpoint, &chat_url).await?;
-    let (_send_a, mut recv_a) = session_a.open_bi().await?;
+    // Sleep 6 seconds; since server doesn't send keepalive and has 5s max idle timeout, connection must time out.
+    tokio::time::sleep(Duration::from_secs(6)).await;
 
-    let _join_a = read_line(&mut recv_a).await?;
-
-    // Client B joins
-    let session_b = connect_to(endpoint, &chat_url).await?;
-    let (mut send_b, mut recv_b) = session_b.open_bi().await?;
-
-    let _join_b_self = read_line(&mut recv_b).await?;
-
-    // Client A should receive Client B join event
-    let join_b_notif = read_line(&mut recv_a).await?;
-    if !join_b_notif.contains("joined") {
-        anyhow::bail!("Client A missed Client B's join notification");
+    // Check that we can't open a stream anymore
+    match session.open_bi().await {
+        Ok(_) => anyhow::bail!("Expected session to time out and reject new stream, but it succeeded"),
+        Err(_) => Ok(()), // Successfully timed out
     }
-
-    // Client B writes a message
-    write_all(&mut send_b, b"test-message-from-b\n").await?;
-
-    // Client A reads the broadcast
-    let broadcast = read_line(&mut recv_a).await?;
-    if !broadcast.contains("test-message-from-b") {
-        anyhow::bail!("Client A missed broadcast message, got: {:?}", broadcast);
-    }
-
-    // Client B leaves
-    drop(send_b);
-    drop(recv_b);
-    drop(session_b);
-
-    // Client A should receive leave event
-    let leave_b = read_line(&mut recv_a).await?;
-    if !leave_b.contains("left") {
-        anyhow::bail!("Client A missed Client B's leave notification");
-    }
-
-    Ok(())
-}
-
-async fn test_session_close(endpoint: &quinn::Endpoint, url: &url::Url) -> Result<()> {
-    let mut echo_url = url.clone();
-    echo_url.set_path("/echo");
-    let session = connect_to(endpoint, &echo_url).await?;
-    session.close(0, "clean-suite-shutdown");
-    // Verify session drops cleanly
-    Ok(())
 }
 
 // ============================================================================
-// SERVER MODE: TESTING AN EXTERNAL CLIENT
+// SERVER MODE: WAITS FOR CONNECTIONS AND RUNS TEST SCHEMAS
 // ============================================================================
 async fn run_server_testsuite(addr_str: &str) -> Result<()> {
     let addr: SocketAddr = addr_str.parse().context("Invalid socket address")?;
+    println!("Starting Server Test Suite on {}...", addr);
 
-    println!("Generating self-signed certificate for localhost/127.0.0.1...");
-    let subject_alt_names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    let certified_key = rcgen::generate_simple_self_signed(subject_alt_names)?;
-
-    let cert_der = CertificateDer::from(certified_key.cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(certified_key.key_pair.serialize_der().into());
-
-    let builder = ServerBuilder::new().with_addr(addr);
-    let mut server = builder.with_certificate(vec![cert_der], key_der)?;
-
+    let mut server = server::WebTransportServer::with_auto_cert(addr)?;
     println!("============================================================");
     println!("          WT-BAHN SERVER TEST SUITE ACTIVE");
     println!("  Waiting for test client connections on: {}", addr);
-    println!("  Please direct your client to connect to one of these cases:");
-    println!("    - https://{}/case/1  (Client stream & clean close test)", addr_str);
-    println!("    - https://{}/case/2  (Server initiated stream test)", addr_str);
-    println!("    - https://{}/case/3  (Server resets stream test)", addr_str);
-    println!("    - https://{}/case/4  (Server closes session test)", addr_str);
+    println!("  Certificate SHA-256 Fingerprint:");
+    println!("    {}", server.cert_hash_sha256().unwrap_or("None"));
     println!("============================================================");
 
-    while let Some(request) = server.accept().await {
-        let path = request.url.path().to_string();
+    while let Some(incoming) = server.accept().await {
+        let path = incoming.path().to_string();
         tokio::spawn(async move {
             match path.as_str() {
-                "/case/1" => {
-                    println!("[Server Mode] Client connected to case 1 (Client stream & close)");
-                    match request.ok().await {
-                        Ok(session) => {
-                            let wt_session = web_transport::Session::from(session);
-                            if let Err(e) = handle_case_1(wt_session).await {
-                                println!("[Server Mode] Case 1 Result: FAILED ({:?})", e);
-                            } else {
-                                println!("[Server Mode] Case 1 Result: PASSED");
-                            }
-                        }
-                        Err(e) => println!("Failed to accept case 1: {:?}", e),
+                "/case/connection" => {
+                    println!("[Server Suite] Case 2: Connection & clean close");
+                    if let Ok(session) = incoming.accept().await {
+                        // Wait for client to close it
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        drop(session);
                     }
                 }
-                "/case/2" => {
-                    println!("[Server Mode] Client connected to case 2 (Server initiated stream)");
-                    match request.ok().await {
-                        Ok(session) => {
-                            let wt_session = web_transport::Session::from(session);
-                            if let Err(e) = handle_case_2(wt_session).await {
-                                println!("[Server Mode] Case 2 Result: FAILED ({:?})", e);
-                            } else {
-                                println!("[Server Mode] Case 2 Result: PASSED");
-                            }
+                "/case/stream_echo" => {
+                    println!("[Server Suite] Case 3: Bidirectional stream echo");
+                    if let Ok(session) = incoming.accept().await {
+                        while let Ok((mut send, mut recv)) = session.accept_bi().await {
+                            tokio::spawn(async move {
+                                loop {
+                                    match recv.read(4096).await {
+                                        Ok(Some(bytes)) => {
+                                            let _ = send.write_all(&bytes).await;
+                                        }
+                                        Ok(None) => {
+                                            let _ = send.finish();
+                                            break;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            });
                         }
-                        Err(e) => println!("Failed to accept case 2: {:?}", e),
                     }
                 }
-                "/case/3" => {
-                    println!("[Server Mode] Client connected to case 3 (Server resets stream)");
-                    match request.ok().await {
-                        Ok(session) => {
-                            let wt_session = web_transport::Session::from(session);
-                            if let Err(e) = handle_case_3(wt_session).await {
-                                println!("[Server Mode] Case 3 Result: FAILED ({:?})", e);
-                            } else {
-                                println!("[Server Mode] Case 3 Result: PASSED");
+                "/case/stream_reset" => {
+                    println!("[Server Suite] Case 4: Stream write and reset");
+                    if let Ok(session) = incoming.accept().await {
+                        if let Ok((mut _send, mut recv)) = session.accept_bi().await {
+                            loop {
+                                match recv.read(4096).await {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => {
+                                        println!("[Server Suite] Case 4: Stream finished cleanly (unexpected, expected reset)");
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        println!("[Server Suite] Case 4: Stream reset successfully detected: {:?}", e);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        Err(e) => println!("Failed to accept case 3: {:?}", e),
                     }
                 }
-                "/case/4" => {
-                    println!("[Server Mode] Client connected to case 4 (Server closes session)");
-                    match request.ok().await {
-                        Ok(session) => {
-                            let wt_session = web_transport::Session::from(session);
-                            if let Err(e) = handle_case_4(wt_session).await {
-                                println!("[Server Mode] Case 4 Result: FAILED ({:?})", e);
-                            } else {
-                                println!("[Server Mode] Case 4 Result: PASSED");
+                "/case/uni_echo" => {
+                    println!("[Server Suite] Case 5: Unidirectional stream echo");
+                    if let Ok(session) = incoming.accept().await {
+                        let session = Arc::new(session);
+                        let s_clone = session.clone();
+                        tokio::spawn(async move {
+                            while let Ok(mut recv) = s_clone.accept_uni().await {
+                                let s_inner = s_clone.clone();
+                                tokio::spawn(async move {
+                                    let mut buf = Vec::new();
+                                    loop {
+                                        match recv.read(4096).await {
+                                            Ok(Some(bytes)) => buf.extend_from_slice(&bytes),
+                                            Ok(None) => break,
+                                            Err(_) => return,
+                                        }
+                                    }
+                                    // Open uni-stream and write data back
+                                    if let Ok(mut send) = s_inner.open_uni().await {
+                                        let _ = send.write_all(&buf).await;
+                                        let _ = send.finish();
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                "/case/datagram_echo" => {
+                    println!("[Server Suite] Case 6: Datagram echo");
+                    if let Ok(session) = incoming.accept().await {
+                        while let Ok(dg) = session.recv_datagram().await {
+                            let _ = session.send_datagram(dg).await;
+                        }
+                    }
+                }
+                "/case/datagram_max_size" => {
+                    println!("[Server Suite] Case 7: Max size datagram");
+                    if let Ok(session) = incoming.accept().await {
+                        while let Ok(dg) = session.recv_datagram().await {
+                            println!("[Server Suite] Case 7: Received datagram size {}", dg.len());
+                            let _ = session.send_datagram(dg).await;
+                        }
+                    }
+                }
+                "/case/abrupt_close" => {
+                    println!("[Server Suite] Case 8: Abrupt disconnection");
+                    if let Ok(session) = incoming.accept().await {
+                        if let Ok((mut _send, mut recv)) = session.accept_bi().await {
+                            loop {
+                                match recv.read(4096).await {
+                                    Ok(Some(b)) => {
+                                        println!("[Server Suite] Case 8: Read bytes: {:?}", b);
+                                    }
+                                    Ok(None) => {
+                                        println!("[Server Suite] Case 8: Clean EOF (unexpected)");
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        println!("[Server Suite] Case 8: Abrupt disconnect detected cleanly: {:?}", e);
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        Err(e) => println!("Failed to accept case 4: {:?}", e),
+                    }
+                }
+                "/case/idle_timeout" => {
+                    println!("[Server Suite] Case 9: Idle timeout (network loss simulation)");
+                    if let Ok(_session) = incoming.accept().await {
+                        // Accept and sleep. Do not send any data, wait for client/server connection timeout.
+                        tokio::time::sleep(Duration::from_secs(8)).await;
+                        println!("[Server Suite] Case 9: Sleep finished, session should have timed out.");
                     }
                 }
                 _ => {
-                    println!("[Server Mode] Rejection unknown path: {}", path);
-                    let _ = request.reject(web_transport_quinn::http::StatusCode::NOT_FOUND).await;
+                    println!("[Server Suite] Rejecting invalid path: {}", path);
+                    let _ = incoming.reject(404).await;
                 }
             }
         });
@@ -474,78 +451,14 @@ async fn run_server_testsuite(addr_str: &str) -> Result<()> {
     Ok(())
 }
 
-// Case 1: Client initiated stream & clean close test
-async fn handle_case_1(session: web_transport::Session) -> Result<()> {
-    // Expect the client to open a bi-stream
-    let (mut send, mut recv) = session.accept_bi().await.context("Client failed to open bi-stream")?;
-    println!("[Server Mode] Case 1: Bi-stream accepted. Waiting for client payload...");
-
-    let mut data = Vec::new();
-    loop {
-        match recv.read(4096).await? {
-            Some(bytes) => {
-                data.extend_from_slice(&bytes);
-                // Echo back
-                write_all(&mut send, &bytes).await?;
-            }
-            None => {
-                println!("[Server Mode] Case 1: Client sent clean EOF.");
-                break;
-            }
-        }
+fn parse_hex_hash(s: &str) -> Result<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        anyhow::bail!("Invalid hex length");
     }
-
-    send.finish()?;
-    if data.is_empty() {
-        anyhow::bail!("Client closed stream without sending any data");
+    let mut bytes = Vec::new();
+    for i in (0..s.len()).step_by(2) {
+        let byte = u8::from_str_radix(&s[i..i+2], 16)?;
+        bytes.push(byte);
     }
-    Ok(())
-}
-
-// Case 2: Server initiated stream test
-async fn handle_case_2(session: web_transport::Session) -> Result<()> {
-    println!("[Server Mode] Case 2: Opening server-initiated bi-stream...");
-    let (mut send, mut recv) = session.open_bi().await.context("Server failed to open bi-stream")?;
-
-    let challenge = b"server-challenge-9876";
-    write_all(&mut send, challenge).await?;
-    send.finish()?;
-
-    println!("[Server Mode] Case 2: Challenge written. Waiting for client response...");
-    let mut response = Vec::new();
-    loop {
-        match recv.read(4096).await? {
-            Some(bytes) => response.extend_from_slice(&bytes),
-            None => break,
-        }
-    }
-
-    if response.is_empty() {
-        anyhow::bail!("Client closed stream without returning challenge response");
-    }
-    println!("[Server Mode] Case 2: Received response from client: {:?}", String::from_utf8_lossy(&response));
-    Ok(())
-}
-
-// Case 3: Server resets stream test
-async fn handle_case_3(session: web_transport::Session) -> Result<()> {
-    println!("[Server Mode] Case 3: Opening stream to reset...");
-    let (mut send, mut _recv) = session.open_bi().await.context("Server failed to open bi-stream")?;
-
-    write_all(&mut send, b"data-before-immediate-reset").await?;
-    // Reset immediately with code 404
-    send.reset(404);
-    println!("[Server Mode] Case 3: Reset stream sent.");
-
-    // Keep session alive for a short time to verify client doesn't panic
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    Ok(())
-}
-
-// Case 4: Server closes session test
-async fn handle_case_4(session: web_transport::Session) -> Result<()> {
-    println!("[Server Mode] Case 4: Immediately closing session...");
-    session.close(0, "clean-server-exit-case-4");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    Ok(())
+    Ok(bytes)
 }

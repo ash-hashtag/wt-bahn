@@ -15,3 +15,6 @@ anyhow = "1.0.95"
 bytes = "1.10.0"
 futures = "0.3.31"
 ring = "0.17.14"
+client = { path = "../client" }
+server = { path = "../server" }
+
